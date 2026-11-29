@@ -1,13 +1,13 @@
-#ifndef COLOR_H
-#define COLOR_H
+#ifndef COLOUR_H
+#define COLOUR_H
 
 #include "vec3.h"
 
 #include <iostream>
 
-using color = vec3;
+using colour = vec3;
 
-void write_color(std::ostream& out, const color& pixel_color) {
+void write_color(std::ostream& out, const colour& pixel_color) {
     auto r = pixel_color.x();
     auto g = pixel_color.y();
     auto b = pixel_color.z();
@@ -17,7 +17,7 @@ void write_color(std::ostream& out, const color& pixel_color) {
     int gbyte = int(255.999 * g);
     int bbyte = int(255.999 * b);
 
-    // Write out the pixel color components.
+    // Write out the pixel colour components.
     out << rbyte << ' ' << gbyte << ' ' << bbyte << '\n';
 }
 
