@@ -19,7 +19,8 @@ class ray {
         return dir; 
     }
 
-    point3 at(double t) const {
+    point3 at(double t) const 
+    {
         return orig + t*dir;
     }
 
