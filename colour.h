@@ -1,9 +1,9 @@
 #ifndef COLOUR_H
 #define COLOUR_H
 
+#include "rtweekend.h"
 #include "vec3.h"
 
-#include <iostream>
 
 using colour = vec3;
 

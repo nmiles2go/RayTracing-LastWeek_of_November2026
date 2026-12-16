@@ -1,10 +1,9 @@
 #ifndef HITTABLE_H
 #define HITTABLE_H
 
-#include "ray.h"
+#include "rtweekend.h"
 
-class hit_record 
-{
+class hit_record {
   public:
     point3 p;
     vec3 normal;
@@ -21,8 +20,7 @@ class hit_record
     }
 };
 
-class hittable 
-{
+class hittable {
   public:
     virtual ~hittable() = default;
 
