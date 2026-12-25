@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P3 PPM Viewer</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; max-width: 1100px; margin: 1.5rem auto; padding: 0 1rem; color: #222; }
+  h1 { margin: 0 0 .25rem; }
+  #drop { border: 2px dashed #999; border-radius: 8px; padding: 1rem; text-align: center; margin: .75rem 0; }
+  #drop.over { background: #eef; border-color: #55f; }
+  .bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .5rem 0; }
+  .bar button { padding: .3rem .6rem; }
+  #info, #hover { font-family: ui-monospace, monospace; font-size: 14px; min-height: 1.3em; }
+  #err { color: #b00; white-space: pre-wrap; }
+  #view { position: relative; height: 70vh; border: 1px solid #bbb; overflow: hidden; cursor: grab;
+          background: repeating-conic-gradient(#ddd 0 25%, #fff 0 50%) 0 0/16px 16px; touch-action: none; }
+  #view.drag { cursor: grabbing; }
+  #cv { display: block; width: 100%; height: 100%; }
+  .hint { color: #666; font-size: 13px; }
+  .sw { display: inline-block; width: 1em; height: 1em; vertical-align: middle; border: 1px solid #888; }
+</style>
+</head>
+<body>
+<h1>P3 PPM Viewer</h1>
+<div class="hint">Runs entirely in your browser. Nothing is uploaded.</div>
+<div id="drop">Drop a .ppm (P3) file here, or <input type="file" id="file" accept=".ppm,.pnm,text/plain"></div>
+
+<div class="bar">
+  <button id="zin" title="Zoom in (+)">+</button>
+  <button id="zout" title="Zoom out (-)">&minus;</button>
+  <button id="fit" title="Fit to view (0)">Fit</button>
+  <button id="one" title="1 image pixel = 1 screen pixel (1)">1:1</button>
+  <span id="zv">100%</span>
+  &nbsp;Channel:
+  <label><input type="radio" name="ch" value="rgb" checked> RGB</label>
+  <label><input type="radio" name="ch" value="0"> R</label>
+  <label><input type="radio" name="ch" value="1"> G</label>
+  <label><input type="radio" name="ch" value="2"> B</label>
+  &nbsp;<label><input type="checkbox" id="grid" checked> Grid and values</label>
+  <button id="save" disabled>Download as PNG</button>
+</div>
+<div id="info"></div>
+<div id="err"></div>
+<div id="view"><canvas id="cv"></canvas></div>
+<div id="hover"></div>
+<div class="hint">Mouse wheel or trackpad pinch: zoom at the cursor. Drag, or arrow keys: pan. Zoom in far enough and each pixel shows its raw R, G, B values from the file.</div>
+
+<script>
+// ---------- Parsing ----------
+// Split text into tokens. '#' to end of line is a comment.
+function tokenize(text) {
+  const tokens = [];
+  for (const line of text.split(/\r?\n|\r/)) {
+    const hash = line.indexOf('#');
+    const data = hash === -1 ? line : line.slice(0, hash);
+    for (const t of data.split(/\s+/)) if (t !== '') tokens.push(t);
+  }
+  return tokens;
+}
+
+function readInt(tokens, i, what) {
+  if (i >= tokens.length) throw new Error(`File ended early while reading ${what}.`);
+  const t = tokens[i];
+  if (!/^\d+$/.test(t)) throw new Error(`Expected a number for ${what}, got "${t}" (token ${i}).`);
+  return parseInt(t, 10);
+}
+
+// Returns raw values (exactly as in the file) and 8-bit RGBA scaled from 0..maxval to 0..255.
+function parseP3(text) {
+  const tokens = tokenize(text);
+  if (tokens[0] !== 'P3') throw new Error(`Not a P3 file: magic is "${tokens[0] ?? '(empty)'}".`);
+  const width  = readInt(tokens, 1, 'width');
+  const height = readInt(tokens, 2, 'height');
+  const maxval = readInt(tokens, 3, 'maxval');
+  if (width < 1 || height < 1) throw new Error('Width and height must be at least 1.');
+  if (maxval < 1 || maxval > 65535) throw new Error(`maxval must be 1..65535, got ${maxval}.`);
+  const n = width * height;
+  const have = tokens.length - 4;
+  if (have < n * 3) throw new Error(`Expected ${n * 3} color values, found ${have}.`);
+
+  const raw = new Uint16Array(n * 3);
+  const rgba = new Uint8ClampedArray(n * 4);
+  let k = 4;
+  for (let p = 0; p < n; p++) {
+    for (let c = 0; c < 3; c++, k++) {
+      const v = readInt(tokens, k, `pixel ${p} channel ${'RGB'[c]}`);
+      if (v > maxval) throw new Error(`Value ${v} at pixel ${p} is above maxval ${maxval}.`);
+      raw[p * 3 + c] = v;
+      rgba[p * 4 + c] = Math.round(v * 255 / maxval);
+    }
+    rgba[p * 4 + 3] = 255;
+  }
+  return { width, height, maxval, raw, rgba, extra: tokens.length - k };
+}
+
+// ---------- Viewer state ----------
+const view = document.getElementById('view');
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const off = document.createElement('canvas');   // the image at 1:1, in the current channel mode
+const offCtx = off.getContext('2d');
+let img = null, name = 'image';
+let channel = 'rgb';
+let scale = 1, tx = 0, ty = 0;                  // screen = image * scale + (tx, ty), in CSS pixels
+const MIN_SCALE = 0.05, MAX_SCALE = 400, VALUES_AT = 44;
+
+function buildOffscreen() {
+  off.width = img.width; off.height = img.height;
+  let data = img.rgba;
+  if (channel !== 'rgb') {
+    // Show one channel as grayscale, so you can see that channel's values on their own.
+    const c = +channel;
+    data = new Uint8ClampedArray(img.rgba.length);
+    for (let p = 0; p < img.width * img.height; p++) {
+      const v = img.rgba[p * 4 + c];
+      data[p * 4] = data[p * 4 + 1] = data[p * 4 + 2] = v;
+      data[p * 4 + 3] = 255;
+    }
+  }
+  offCtx.putImageData(new ImageData(data, img.width, img.height), 0, 0);
+}
+
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(view.clientWidth * dpr);
+  cv.height = Math.round(view.clientHeight * dpr);
+  draw();
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  document.getElementById('zv').textContent = (scale * 100 >= 10 ? Math.round(scale * 100) : (scale * 100).toFixed(1)) + '%';
+  if (!img) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = false;            // keep pixels as sharp squares
+  ctx.drawImage(off, tx, ty, img.width * scale, img.height * scale);
+
+  if (!document.getElementById('grid').checked || scale < 8) return;
+  const vw = view.clientWidth, vh = view.clientHeight;
+  const x0 = Math.max(0, Math.floor(-tx / scale)), x1 = Math.min(img.width,  Math.ceil((vw - tx) / scale));
+  const y0 = Math.max(0, Math.floor(-ty / scale)), y1 = Math.min(img.height, Math.ceil((vh - ty) / scale));
+
+  // Grid lines between pixels
+  ctx.strokeStyle = 'rgba(128,128,128,0.6)';
+  ctx.lineWidth = 1 / dpr;
+  ctx.beginPath();
+  for (let x = x0; x <= x1; x++) { const sx = Math.round((tx + x * scale) * dpr) / dpr; ctx.moveTo(sx, ty + y0 * scale); ctx.lineTo(sx, ty + y1 * scale); }
+  for (let y = y0; y <= y1; y++) { const sy = Math.round((ty + y * scale) * dpr) / dpr; ctx.moveTo(tx + x0 * scale, sy); ctx.lineTo(tx + x1 * scale, sy); }
+  ctx.stroke();
+
+  if (scale < VALUES_AT) return;
+  // Raw values written inside each visible pixel
+  const lines = channel === 'rgb' ? 3 : 1;
+  const digits = String(img.maxval).length + 2;
+  const fs = Math.min(scale / (lines + 1), (scale * 0.9) / (digits * 0.62), 28);
+  ctx.font = `${fs}px ui-monospace, monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const p = y * img.width + x;
+      const r = img.rgba[p * 4], g = img.rgba[p * 4 + 1], b = img.rgba[p * 4 + 2];
+      const lum = channel === 'rgb' ? 0.299 * r + 0.587 * g + 0.114 * b : img.rgba[p * 4 + +channel];
+      ctx.fillStyle = lum > 140 ? '#000' : '#fff';
+      const cx = tx + (x + 0.5) * scale, cy = ty + (y + 0.5) * scale;
+      if (lines === 3) {
+        for (let c = 0; c < 3; c++) ctx.fillText('RGB'[c] + ' ' + img.raw[p * 3 + c], cx, cy + (c - 1) * fs * 1.15);
+      } else {
+        ctx.fillText(String(img.raw[p * 3 + +channel]), cx, cy);
+      }
+    }
+  }
+}
+
+// ---------- Zoom and pan ----------
+function zoomAt(factor, sx, sy) {
+  const s2 = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale * factor));
+  tx = sx - (sx - tx) * (s2 / scale);           // keep the point under the cursor fixed
+  ty = sy - (sy - ty) * (s2 / scale);
+  scale = s2;
+  draw();
+}
+function fit() {
+  if (!img) return;
+  const vw = view.clientWidth, vh = view.clientHeight;
+  scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, Math.min(vw / img.width, vh / img.height) * 0.95));
+  tx = (vw - img.width * scale) / 2; ty = (vh - img.height * scale) / 2;
+  draw();
+}
+function center() { return [view.clientWidth / 2, view.clientHeight / 2]; }
+
+view.addEventListener('wheel', e => {
+  e.preventDefault();
+  const r = view.getBoundingClientRect();
+  const dy = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;  // lines -> pixels
+  zoomAt(Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0015)), e.clientX - r.left, e.clientY - r.top);
+}, { passive: false });
+
+let drag = null;
+view.addEventListener('pointerdown', e => {
+  view.setPointerCapture(e.pointerId);
+  drag = { x: e.clientX, y: e.clientY };
+  view.classList.add('drag');
+});
+view.addEventListener('pointermove', e => {
+  if (drag) {
+    tx += e.clientX - drag.x; ty += e.clientY - drag.y;
+    drag = { x: e.clientX, y: e.clientY };
+    draw();
+  }
+  showHover(e);
+});
+const endDrag = () => { drag = null; view.classList.remove('drag'); };
+view.addEventListener('pointerup', endDrag);
+view.addEventListener('pointercancel', endDrag);
+view.addEventListener('pointerleave', () => { if (!drag) document.getElementById('hover').textContent = ''; });
+
+function showHover(e) {
+  const out = document.getElementById('hover');
+  if (!img) return;
+  const r = view.getBoundingClientRect();
+  const x = Math.floor((e.clientX - r.left - tx) / scale), y = Math.floor((e.clientY - r.top - ty) / scale);
+  if (x < 0 || y < 0 || x >= img.width || y >= img.height) { out.textContent = ''; return; }
+  const p = y * img.width + x;
+  const R = img.raw[p * 3], G = img.raw[p * 3 + 1], B = img.raw[p * 3 + 2];
+  const r8 = img.rgba[p * 4], g8 = img.rgba[p * 4 + 1], b8 = img.rgba[p * 4 + 2];
+  const hex = '#' + [r8, g8, b8].map(v => v.toString(16).padStart(2, '0')).join('');
+  out.innerHTML = `<span class="sw" style="background:${hex}"></span> (x ${x}, y ${y}) &nbsp; raw R ${R} G ${G} B ${B} of ${img.maxval}` +
+    (img.maxval !== 255 ? ` &nbsp; 8-bit ${r8} ${g8} ${b8}` : '') + ` &nbsp; ${hex}`;
+}
+
+document.getElementById('zin').onclick  = () => zoomAt(1.5, ...center());
+document.getElementById('zout').onclick = () => zoomAt(1 / 1.5, ...center());
+document.getElementById('fit').onclick  = fit;
+document.getElementById('one').onclick  = () => zoomAt(1 / scale, ...center());
+document.getElementById('grid').onchange = draw;
+for (const rb of document.querySelectorAll('input[name=ch]')) rb.onchange = () => { channel = rb.value; if (img) buildOffscreen(); draw(); };
+
+window.addEventListener('keydown', e => {
+  if (!img || e.target.tagName === 'INPUT' && e.target.type === 'file') return;
+  const step = 60;
+  switch (e.key) {
+    case 'ArrowLeft':  tx += step; break;
+    case 'ArrowRight': tx -= step; break;
+    case 'ArrowUp':    ty += step; break;
+    case 'ArrowDown':  ty -= step; break;
+    case '+': case '=': zoomAt(1.5, ...center()); return;
+    case '-': case '_': zoomAt(1 / 1.5, ...center()); return;
+    case '0': fit(); return;
+    case '1': zoomAt(1 / scale, ...center()); return;
+    default: return;
+  }
+  e.preventDefault();
+  draw();
+});
+new ResizeObserver(resizeCanvas).observe(view);
+
+// ---------- Loading ----------
+async function load(file) {
+  const err = document.getElementById('err'), info = document.getElementById('info');
+  err.textContent = ''; info.textContent = '';
+  try {
+    img = parseP3(await file.text());
+    name = file.name.replace(/\.[^.]*$/, '') || 'image';
+    info.textContent = `${file.name}: ${img.width} x ${img.height}, maxval ${img.maxval}` +
+      (img.extra ? ` (ignored ${img.extra} extra values)` : '');
+    document.getElementById('save').disabled = false;
+    buildOffscreen();
+    fit();
+  } catch (e) {
+    img = null; draw();
+    document.getElementById('save').disabled = true;
+    err.textContent = 'Could not read file: ' + e.message;
+  }
+}
+document.getElementById('file').addEventListener('change', e => e.target.files[0] && load(e.target.files[0]));
+const drop = document.getElementById('drop');
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) load(e.dataTransfer.files[0]); });
+
+// ---------- Export: full image, original colors, at 1:1 ----------
+document.getElementById('save').addEventListener('click', () => {
+  const c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height;
+  c.getContext('2d').putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+  c.toBlob(blob => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name + '.png';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }, 'image/png');
+});
+</script>
+</body>
+</html>

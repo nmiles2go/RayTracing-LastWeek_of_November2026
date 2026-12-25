@@ -35,6 +35,7 @@ inline double random_double()
 inline double random_double(double min, double max)
 {
     // Returns a random real number between [min, max)
+    // Random double returns a number between 
     return min + (max-min)* random_double();
 }
 
